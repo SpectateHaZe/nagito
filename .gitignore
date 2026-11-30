@@ -1,4 +1,5 @@
 /target
 /.toolchain
+/dist
 
 /native/build

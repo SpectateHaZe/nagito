@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    name: Build & test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew update
+          brew install cmake ninja pkg-config ffmpeg sdl2 opus openssl@3 protobuf@29 json-c miniupnpc libevent
+          # Avoid OpenSSL 4 shadowing openssl@3 headers for bundled curl
+          brew unlink openssl@4 || true
+          pip3 install --user 'protobuf>=5,<6' --break-system-packages
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build & test
+        run: |
+          cargo test --release
+          cargo build --release
+
+      - name: Package .app bundle
+        run: ./scripts/bundle-macos.sh --skip-build
+
+  windows:
+    name: Build & test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-protobuf
+            mingw-w64-ucrt-x86_64-json-c
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-libevent
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-protobuf
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Build & test
+        shell: pwsh
+        env:
+          NAGITO_MSYS: C:\msys64
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          cargo test --release --target x86_64-pc-windows-gnu
+          cargo build --release --target x86_64-pc-windows-gnu
