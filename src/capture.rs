@@ -1,4 +1,4 @@
-//! Capture card source: Media Foundation video via nokhwa, audio passthrough via cpal.
+//! Capture card source: Media Foundation (Windows) / AVFoundation (macOS) video via nokhwa, audio passthrough via cpal.
 
 use crate::video::{Frame, FrameSlot, Pixels};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -9,6 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Requests camera permission on macOS (AVFoundation) so USB capture cards can be enumerated.
+pub fn init() {
+    #[cfg(target_os = "macos")]
+    nokhwa::nokhwa_initialize(|_| {});
+}
+
 #[derive(Clone, PartialEq)]
 pub struct VideoDevice {
     pub index: u32,
@@ -16,7 +22,7 @@ pub struct VideoDevice {
 }
 
 pub fn video_devices() -> Vec<VideoDevice> {
-    nokhwa::query(ApiBackend::MediaFoundation)
+    nokhwa::query(ApiBackend::Auto)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|c| match c.index() {

@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod capture;
 mod input;
@@ -253,6 +253,58 @@ struct App {
     rebinding: Option<(usize, bool)>,
     kbm: input::Kbm,
     grabbed: bool,
+    #[cfg(target_os = "macos")]
+    pacer: MacPacer,
+}
+
+#[cfg(target_os = "macos")]
+struct MacPacer {
+    state: Arc<(std::sync::Mutex<Option<Instant>>, std::sync::Condvar)>,
+    started: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl MacPacer {
+    fn new() -> Self {
+        Self { state: Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new())), started: false }
+    }
+
+    /// Wakes egui right at `target`: sleeps until ~1.5 ms before, then spins to avoid macOS CFRunLoopTimer coalescing slop.
+    fn arm(&mut self, target: Instant, ctx: &egui::Context) {
+        if !self.started {
+            self.started = true;
+            let state = self.state.clone();
+            let c = ctx.clone();
+            std::thread::spawn(move || {
+                let (lock, cv) = &*state;
+                let mut g = lock.lock().unwrap();
+                loop {
+                    let Some(deadline) = *g else {
+                        g = cv.wait(g).unwrap();
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if let Some(sleep_for) = deadline.checked_duration_since(now).and_then(|d| d.checked_sub(Duration::from_micros(1500))) {
+                        g = cv.wait_timeout(g, sleep_for).unwrap().0;
+                        continue;
+                    }
+                    *g = None;
+                    drop(g);
+                    while Instant::now() < deadline {
+                        std::hint::spin_loop();
+                    }
+                    c.request_repaint();
+                    g = lock.lock().unwrap();
+                }
+            });
+        }
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        if g.is_none_or(|cur| target < cur) {
+            *g = Some(target);
+            cv.notify_one();
+        }
+    }
 }
 
 impl App {
@@ -261,6 +313,10 @@ impl App {
         let rs = cc.wgpu_render_state.as_ref().expect("nagito needs the wgpu renderer");
         video::install(rs);
         let mut s: Settings = cc.storage.and_then(|st| eframe::get_value(st, "nagito")).unwrap_or_default();
+        #[cfg(not(target_os = "windows"))]
+        if s.scaler == Scaler::RtxVideo {
+            s.scaler = Scaler::Fsr;
+        }
         if std::env::var_os("NAGITO_SCREENSHOT_REMOTE").is_some() {
             s.source = Source::RemotePlay;
         }
@@ -297,6 +353,8 @@ impl App {
             rebinding: None,
             kbm: input::Kbm::default(),
             grabbed: false,
+            #[cfg(target_os = "macos")]
+            pacer: MacPacer::new(),
         };
         if app.s.keys.len() != input::DEFAULT.len() || app.s.keys_version < KEYS_VERSION {
             app.s.keys = input::defaults();
@@ -916,7 +974,11 @@ impl App {
 
                 ui.add_space(4.0);
                 label_caps(ui, "SCALING");
+                #[cfg(target_os = "windows")]
                 widgets::segmented(ui, &mut self.s.scaler, &[(Scaler::RtxVideo, "RTX VSR"), (Scaler::Fsr, "FSR 1"), (Scaler::Bicubic, "Bicubic"), (Scaler::Bilinear, "Basic")]);
+                #[cfg(not(target_os = "windows"))]
+                widgets::segmented(ui, &mut self.s.scaler, &[(Scaler::Fsr, "FSR 1"), (Scaler::Bicubic, "Bicubic"), (Scaler::Bilinear, "Basic")]);
+                #[cfg(target_os = "windows")]
                 if self.s.scaler == Scaler::RtxVideo {
                     let why = self.stats().and_then(|s| s.vsr).and_then(|r| r.err());
                     let text = why.map_or("NVIDIA AI upscaler for RTX cards. Falls back to FSR 1 when unavailable.".to_owned(), |e| format!("Using FSR 1 instead: {e}."));
@@ -1449,6 +1511,7 @@ impl App {
         let p = ui.painter();
         p.rect_filled(avail, 0.0, Color32::BLACK);
         let size_px = [(size.x * ppp).round() as u32, (size.y * ppp).round() as u32];
+        #[cfg(target_os = "windows")]
         if let Session::Remote(stream) = &live.session {
             stream.set_vsr(self.s.scaler == Scaler::RtxVideo, size_px);
         }
@@ -1469,10 +1532,11 @@ impl App {
             // Wake up again when the real frame should replace the generated one.
             let half = Duration::from_secs_f32(0.5 / stats.source_fps.clamp(20.0, 240.0));
             let real_at = *live.slot.real_at.lock().unwrap();
-            if live.slot.has_pending() {
-                ui.ctx().request_repaint_after(half);
-            } else if let Some(t) = real_at {
+            let target = if live.slot.has_pending() { Some(Instant::now() + half) } else { real_at };
+            if let Some(t) = target {
                 ui.ctx().request_repaint_after(t.saturating_duration_since(Instant::now()));
+                #[cfg(target_os = "macos")]
+                self.pacer.arm(t, ui.ctx());
             }
         }
         if self.s.show_stats {
@@ -1647,9 +1711,16 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         // Smooth 60 no longer forces VSync: on a high-refresh screen that made 60 fps judder (2-3 refresh cadence).
+        // Metal only advertises Fifo and Immediate (no Mailbox), so AutoNoVsync maps LowDelay to Immediate safely there.
+        #[cfg(target_os = "windows")]
         let present_mode = match self.s.present {
             Present::LowDelay => wgpu::PresentMode::Mailbox,
             Present::Tearing => wgpu::PresentMode::Immediate, // lets G-Sync/FreeSync refresh exactly on each frame
+            Present::Vsync => wgpu::PresentMode::Fifo,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let present_mode = match self.s.present {
+            Present::LowDelay | Present::Tearing => wgpu::PresentMode::AutoNoVsync,
             Present::Vsync => wgpu::PresentMode::Fifo,
         };
         frame.set_wgpu_surface_config(egui_wgpu::SurfaceConfig { present_mode, desired_maximum_frame_latency: Some(1) });
@@ -1695,7 +1766,11 @@ impl eframe::App for App {
         let grab = kbm;
         if grab != self.grabbed {
             self.grabbed = grab;
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if grab { egui::CursorGrab::Confined } else { egui::CursorGrab::None }));
+            #[cfg(target_os = "macos")]
+            let grab_mode = egui::CursorGrab::Locked;
+            #[cfg(not(target_os = "macos"))]
+            let grab_mode = egui::CursorGrab::Confined;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if grab { grab_mode } else { egui::CursorGrab::None }));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!grab));
         }
 
@@ -1740,9 +1815,19 @@ fn dev_screenshot(ctx: &egui::Context, path: &str) {
     })));
 }
 
+#[cfg(target_os = "windows")]
 #[link(name = "winmm")]
 unsafe extern "system" {
     fn timeBeginPeriod(ms: u32) -> u32;
+}
+
+fn crash_log_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    return std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("nagito");
+    #[cfg(target_os = "macos")]
+    return std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Logs/nagito");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    return std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state/nagito");
 }
 
 fn screenshot_size() -> [f32; 2] {
@@ -1753,19 +1838,34 @@ fn screenshot_size() -> [f32; 2] {
 }
 
 fn main() -> eframe::Result {
-    // 1 ms timer resolution so generated and real frames are presented on time, not on 15.6 ms ticks.
-    unsafe { timeBeginPeriod(1) };
-    // There is no console window, so panics go to %APPDATA%\nagito\crash.log.
+    // 1 ms timer resolution on Windows so generated and real frames are presented on time, not on 15.6 ms ticks.
+    #[cfg(target_os = "windows")]
+    unsafe {
+        timeBeginPeriod(1);
+    }
+    capture::init();
+    // There is no console window, so panics go to a platform log file.
     std::panic::set_hook(Box::new(|info| {
-        let dir = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("nagito");
+        let dir = crash_log_dir();
         let _ = std::fs::create_dir_all(&dir);
         let msg = format!("{info}\n{}\n", std::backtrace::Backtrace::force_capture());
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")).and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
     }));
     let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
-        // DX12 so AMD Fluid Motion Frames and NVIDIA Smooth Motion can hook our swapchain.
-        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+        #[cfg(target_os = "windows")]
+        {
+            // DX12 so AMD Fluid Motion Frames and NVIDIA Smooth Motion can hook our swapchain.
+            setup.instance_descriptor.backends = wgpu::Backends::DX12;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            setup.instance_descriptor.backends = wgpu::Backends::METAL;
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            setup.instance_descriptor.backends = wgpu::Backends::PRIMARY;
+        }
         setup.power_preference = wgpu::PowerPreference::HighPerformance;
     }
     let screenshot = std::env::var_os("NAGITO_SCREENSHOT").is_some();

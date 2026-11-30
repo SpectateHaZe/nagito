@@ -94,8 +94,9 @@ unsafe extern "C" {
     fn nagito_stream_set_pin(s: *mut c_void, pin: *const c_char);
     fn nagito_stream_set_input(s: *mut c_void, input: *const Input);
     fn nagito_stream_stats(s: *mut c_void, out: *mut RawStats);
+    #[cfg(target_os = "windows")]
     fn nagito_stream_set_vsr(s: *mut c_void, on: i32, out_w: i32, out_h: i32);
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "windows"))]
     fn nagito_vsr_selftest(top: *mut u8, bottom: *mut u8, err: *mut c_char, err_size: usize) -> i32;
 }
 
@@ -321,6 +322,7 @@ pub struct Stream {
     state: Arc<StreamState>,
     audio_stop: Arc<AtomicBool>,
     last_input: Mutex<Input>,
+    #[cfg(target_os = "windows")]
     last_vsr: Mutex<(bool, u32, u32)>,
     stats_at: Mutex<Instant>,
 }
@@ -418,7 +420,15 @@ impl Stream {
             }
             Err(e) => slot.stats.lock().unwrap().audio = Some(format!("No sound: {e}")),
         });
-        Ok(Self { raw, state, audio_stop, last_input: Mutex::new(Input::default()), last_vsr: Mutex::new((false, 0, 0)), stats_at: Mutex::new(Instant::now()) })
+        Ok(Self {
+            raw,
+            state,
+            audio_stop,
+            last_input: Mutex::new(Input::default()),
+            #[cfg(target_os = "windows")]
+            last_vsr: Mutex::new((false, 0, 0)),
+            stats_at: Mutex::new(Instant::now()),
+        })
     }
 
     /// Answers the PS5's login passcode prompt.
@@ -438,6 +448,7 @@ impl Stream {
     }
 
     /// Turns RTX Video Super Resolution on or off, upscaling to `size` (the picture's size on screen).
+    #[cfg(target_os = "windows")]
     pub fn set_vsr(&self, on: bool, size: [u32; 2]) {
         let mut last = self.last_vsr.lock().unwrap();
         if *last != (on, size[0], size[1]) {
@@ -479,7 +490,8 @@ mod tests {
         assert_eq!(super::parse_account_id("not base64!"), None);
     }
 
-    /// Runs on NVIDIA cards only; elsewhere it reports why and passes.
+    /// Runs on NVIDIA cards on Windows only; elsewhere it reports why and passes.
+    #[cfg(target_os = "windows")]
     #[test]
     fn rtx_video_upscales_with_correct_colors() {
         let (mut top, mut bottom, mut err) = ([0u8; 4], [0u8; 4], [0 as std::ffi::c_char; 256]);
