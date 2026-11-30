@@ -8,7 +8,7 @@ mod theme;
 mod video;
 mod widgets;
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Stroke, StrokeKind};
 use eframe::egui_wgpu::{self, wgpu};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,6 +39,45 @@ enum Present {
     LowDelay,
     Tearing,
     Vsync,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum SettingsTab {
+    Stream,
+    Display,
+    Controller,
+    Kbm,
+    Consoles,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 5] = [Self::Stream, Self::Display, Self::Controller, Self::Kbm, Self::Consoles];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stream => "Stream",
+            Self::Display => "Display & Audio",
+            Self::Controller => "Controller",
+            Self::Kbm => "Keyboard & Mouse",
+            Self::Consoles => "Consoles & PSN",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Stream => "Video resolution, frame rate, codec and network bandwidth for Remote Play.",
+            Self::Display => "How frames reach your monitor, fullscreen behavior and master audio level.",
+            Self::Controller => "DualSense haptics, adaptive triggers, sensors and button remapping.",
+            Self::Kbm => "Raw mouse aiming and full keyboard, mouse button and scroll bindings.",
+            Self::Consoles => "Your PSN account ID, saved PS5 links and friend invites.",
+        }
+    }
+
+    fn step(self, delta: isize) -> Self {
+        let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as isize;
+        let next = (i + delta).clamp(0, Self::ALL.len() as isize - 1) as usize;
+        Self::ALL[next]
+    }
 }
 
 /// Everything nagito remembers between launches.
@@ -100,9 +139,7 @@ impl Settings {
             button_map: self.button_map,
         }
     }
-
 }
-
 
 impl Default for Settings {
     fn default() -> Self {
@@ -200,6 +237,8 @@ struct App {
     live: Option<Live>,
     playing: bool,
     settings_open: bool,
+    settings_tab: SettingsTab,
+    editing_psn: bool,
     discovery: Option<remote::Discovery>,
     discovery_failed: bool,
     link: Option<LinkForm>,
@@ -225,6 +264,16 @@ impl App {
         if std::env::var_os("NAGITO_SCREENSHOT_REMOTE").is_some() {
             s.source = Source::RemotePlay;
         }
+        if std::env::var_os("NAGITO_SCREENSHOT_CAPTURE").is_some() {
+            s.source = Source::Capture;
+        }
+        let settings_tab = match std::env::var("NAGITO_SCREENSHOT_TAB").ok().as_deref() {
+            Some("display") => SettingsTab::Display,
+            Some("controller") => SettingsTab::Controller,
+            Some("kbm") => SettingsTab::Kbm,
+            Some("consoles") => SettingsTab::Consoles,
+            _ => SettingsTab::Stream,
+        };
         let mut app = Self {
             s,
             videos: vec![],
@@ -233,6 +282,8 @@ impl App {
             live: None,
             playing: false,
             settings_open: std::env::var_os("NAGITO_SCREENSHOT_SETTINGS").is_some(),
+            settings_tab,
+            editing_psn: false,
             discovery: None,
             discovery_failed: false,
             link: None,
@@ -390,7 +441,7 @@ impl App {
                 }
                 let owner = self.selected_console().and_then(|c| c.linked).and_then(|l| l.account_id);
                 let Some(account) = remote::parse_account_id(owner.as_deref().unwrap_or(&self.s.account_id)) else {
-                    self.notify("Add your PSN account ID in the sidebar first.", false);
+                    self.notify("Add your PSN account ID in the sidebar or Settings first.", false);
                     return;
                 };
                 let Some(mut linked) = self.selected_console().and_then(|c| c.linked.map(|l| (l, c.addr))).map(|(mut l, a)| {
@@ -418,93 +469,129 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on && (self.s.mode == Mode::Smooth || self.s.start_fullscreen)));
     }
 
-    fn mode_note(&self) -> String {
+    fn mode_note(&self) -> &'static str {
         match self.s.mode {
-            Mode::Responsive => "Each frame is shown the moment it arrives. Lowest delay.".into(),
-            Mode::Smooth => "nagito draws a frame between every two it gets, so a 30 fps stream plays at 60. Adds half a frame of delay (17 ms at 30 fps); fast motion can wobble a little at edges.".into(),
+            Mode::Responsive => "Shows each frame immediately for lowest delay.",
+            Mode::Smooth => "Generates an in-between frame so 30 fps plays at 60 (+17 ms delay).",
+        }
+    }
+
+    fn scaler_name(&self) -> &'static str {
+        match self.s.scaler {
+            Scaler::RtxVideo => "RTX VSR",
+            Scaler::Fsr => "FSR 1",
+            Scaler::Bicubic => "Bicubic",
+            Scaler::Bilinear => "Basic",
         }
     }
 
     fn launcher(&mut self, ui: &mut egui::Ui, full: Rect) {
         let ctx = ui.ctx().clone();
-        let m = (full.width() * 0.03).clamp(24.0, 48.0);
+        let m = (full.width() * 0.025).clamp(18.0, 34.0);
         let inner = full.shrink(m);
 
-        let word = ui.painter().text(inner.left_top(), Align2::LEFT_TOP, "nagito", display(34.0), PAPER);
-        let btn = Rect::from_min_size(pos2(word.right() + 24.0, inner.top() + 3.0), vec2(104.0, 34.0));
-        let label = if self.settings_open { "Done" } else { "Settings" };
-        if ui.put(btn, egui::Button::new(label).corner_radius(17.0)).clicked() {
-            self.settings_open = !self.settings_open;
+        // Top bar: brand wordmark + Play / Settings switcher + live status chip.
+        let word = ui.painter().text(pos2(inner.left(), inner.top() + 18.0), Align2::LEFT_CENTER, "nagito", display(32.0), PAPER);
+        let tabs_rect = Rect::from_min_size(pos2(word.right() + 24.0, inner.top() + 1.0), vec2(180.0, 34.0));
+        let was_settings = self.settings_open;
+        widgets::top_tabs(ui, tabs_rect, &mut self.settings_open, &[(false, "Play"), (true, "Settings")]);
+        if self.settings_open != was_settings {
+            self.rebinding = None;
         }
         let (status, ok) = self.status_line();
-        widgets::status_chip(ui, pos2(inner.right(), inner.top() + 20.0), &status, ok);
+        widgets::status_chip(ui, pos2(inner.right(), inner.top() + 18.0), &status, ok);
 
-        let body = Rect::from_min_max(pos2(inner.left(), inner.top() + 72.0), inner.max);
-        let side_w = (body.width() * 0.32).clamp(340.0, 420.0);
-        let side = Rect::from_min_max(pos2(body.right() - side_w, body.top()), body.max);
-        let stage = Rect::from_min_max(body.min, pos2(side.left() - m, body.bottom()));
-
+        let body = Rect::from_min_max(pos2(inner.left(), inner.top() + 56.0), inner.max);
+        let notice_area;
         if self.settings_open {
-            self.settings_stage(ui, stage);
-        } else if self.link.is_some() {
-            self.link_stage(ui, stage);
+            self.settings_view(ui, body);
+            notice_area = body;
         } else {
-            self.stage(ui, stage);
+            let gap = (full.width() * 0.018).clamp(16.0, 24.0);
+            let side_w = (body.width() * 0.31).clamp(312.0, 380.0);
+            let side = Rect::from_min_max(pos2(body.right() - side_w, body.top()), body.max);
+            let stage = Rect::from_min_max(body.min, pos2(side.left() - gap, body.bottom()));
+            if self.link.is_some() {
+                self.link_stage(ui, stage);
+            } else {
+                self.stage(ui, stage);
+            }
+            self.sidebar(ui, side, &ctx);
+            notice_area = stage;
         }
-        self.sidebar(ui, side, &ctx);
 
         if let Some((text, good, at)) = &self.notice {
             if at.elapsed() < Duration::from_secs(6) {
-                let r = Rect::from_center_size(pos2(stage.center().x, stage.bottom() - 70.0), vec2((stage.width() - 48.0).min(560.0), 44.0));
-                ui.painter().rect_filled(r, 12.0, PANEL_HI);
-                ui.painter().circle_filled(pos2(r.left() + 20.0, r.center().y), 4.5, if *good { SIGNAL } else { FLARE });
-                ui.painter().text(pos2(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(15.0), PAPER);
+                let r = Rect::from_center_size(pos2(notice_area.center().x, notice_area.bottom() - 56.0), vec2((notice_area.width() - 48.0).min(560.0), 42.0));
+                let p = ui.painter();
+                p.rect_filled(r, 12.0, PANEL_HI);
+                p.rect_stroke(r, 12.0, Stroke::new(1.0, if *good { SIGNAL.gamma_multiply(0.5) } else { FLARE.gamma_multiply(0.6) }), StrokeKind::Inside);
+                p.circle_filled(pos2(r.left() + 18.0, r.center().y), 4.5, if *good { SIGNAL } else { FLARE });
+                p.text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(14.5), PAPER);
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
 
         let typing = ctx.memory(|m| m.focused().is_some());
-        if !typing && self.link.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            self.run_action(&ctx);
+        if !typing && self.rebinding.is_none() {
+            let (comma, esc, enter, up, down) = ctx.input(|i| {
+                (
+                    i.modifiers.command && i.key_pressed(egui::Key::Comma),
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                )
+            });
+            if comma {
+                self.settings_open = !self.settings_open;
+            } else if esc {
+                if self.link.is_some() {
+                    self.link = None;
+                } else if self.settings_open {
+                    self.settings_open = false;
+                }
+            } else if self.settings_open {
+                if up {
+                    self.settings_tab = self.settings_tab.step(-1);
+                } else if down {
+                    self.settings_tab = self.settings_tab.step(1);
+                }
+            } else if self.link.is_none() && enter {
+                self.run_action(&ctx);
+            }
         }
     }
 
     fn status_line(&self) -> (String, bool) {
         if self.s.source == Source::RemotePlay {
             if self.discovery_failed {
-                return ("Remote Play could not start its network layer".into(), false);
+                return ("Remote Play network error".into(), false);
             }
             return match self.selected_console() {
-                None => ("Looking for consoles on your network".into(), false),
+                None => ("Looking for consoles…".into(), false),
                 Some(c) => match (&c.linked, &c.power) {
-                    (None, _) => (format!("{} is not linked yet", c.name), false),
+                    (None, _) => (format!("{} · not linked", c.name), false),
                     (_, Some(remote::Power::Ready)) => (format!("{} is ready", c.name), true),
                     (_, Some(remote::Power::Resting)) => (format!("{} is resting", c.name), false),
-                    (Some(l), None) if l.shared => (format!("{} is shared over the internet", c.name), true),
-                    _ => (format!("{} is not on your network", c.name), false),
+                    (Some(l), None) if l.shared => (format!("{} · shared over internet", c.name), true),
+                    _ => (format!("{} is offline", c.name), false),
                 },
             };
         }
         match self.stats() {
             None => ("No capture card connected".into(), false),
             Some(s) if s.error.is_some() => ("Capture card stopped".into(), false),
-            Some(s) if s.width == 0 => ("Waiting for picture".into(), false),
+            Some(s) if s.width == 0 => ("Waiting for signal…".into(), false),
             Some(s) => (format!("{}×{} at {:.0} fps", s.width, s.height, s.source_fps), true),
         }
     }
 
-    /// Big centered message inside the stage screen.
-    fn stage_message(p: &egui::Painter, screen: Rect, title: &str, hint: &str) {
-        p.text(screen.center() - vec2(0.0, 18.0), Align2::CENTER_CENTER, title, display(40.0), PAPER);
-        let g = p.layout(hint.to_owned(), FontId::proportional(16.0), HAZE, (screen.width() * 0.6).min(520.0));
-        p.galley(screen.center() + vec2(-g.size().x / 2.0, 14.0), g, HAZE);
-    }
-
     fn screen_rect(area: Rect) -> Rect {
-        Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - 40.0))
+        Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - 34.0))
     }
 
-    /// The big preview of what will be on screen.
+    /// The big preview / console hero stage on the left of the launcher.
     fn stage(&mut self, ui: &mut egui::Ui, area: Rect) {
         let screen = Self::screen_rect(area);
         let mut size = screen.shrink(6.0).size();
@@ -514,33 +601,12 @@ impl App {
             size.y = size.x * 9.0 / 16.0;
         }
         let p = ui.painter();
-        p.rect_filled(screen.expand(1.0), 16.0, LINE);
-        p.rect_filled(screen, 15.0, DEEP);
-        let cap_y = screen.bottom() + 22.0;
+        p.rect_filled(screen, 16.0, DEEP);
+        p.rect_stroke(screen, 16.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        let cap_y = screen.bottom() + 19.0;
 
         if self.s.source == Source::RemotePlay {
-            let (title, hint) = match self.selected_console() {
-                _ if self.discovery_failed => ("Network unavailable".into(), "nagito could not open a network socket for Remote Play. Check your firewall.".into()),
-                None => ("Looking for your PS5".into(), "Turn on the console and make sure this PC is on the same network. Remote Play must be on: Settings, System, Remote Play.".into()),
-                Some(c) => {
-                    let hint = match (&c.linked, &c.power) {
-                        (None, _) => "Link it once with the code from your PS5, then play any time.".to_string(),
-                        (_, Some(remote::Power::Resting)) => "It is in rest mode. Wake it up from here.".into(),
-                        (_, Some(remote::Power::Ready)) if !c.app.is_empty() => format!("Playing {}. Press Enter to jump in.", c.app),
-                        (_, Some(remote::Power::Ready)) => "Ready. Press Enter to start streaming.".into(),
-                        (Some(l), None) if l.shared => "A friend shared this PS5. Press Enter to connect. If it fails, the console may be off or its router ports are not open.".into(),
-                        _ => "Not found on your network right now. Turn it on, or check that it is on the same network.".into(),
-                    };
-                    (c.name, hint)
-                }
-            };
-            Self::stage_message(p, screen, &title, &hint);
-            if let Some(c) = self.selected_console() {
-                p.text(pos2(screen.left() + 4.0, cap_y), Align2::LEFT_CENTER, &c.addr, FontId::proportional(16.0), PAPER);
-                let q = self.s.quality();
-                let codec = if q.hevc { "HEVC" } else { "H.264" };
-                p.text(pos2(screen.right() - 4.0, cap_y), Align2::RIGHT_CENTER, format!("Streams at {}p {} fps, {codec}, {} Mbps", q.height, q.fps, self.s.bitrate_mbps), FontId::proportional(15.0), HAZE);
-            }
+            self.remote_stage(ui, screen, cap_y);
             return;
         }
 
@@ -555,16 +621,35 @@ impl App {
                 ));
             }
             _ => {
-                let (title, hint) = match &stats {
-                    None => ("No capture card", "Plug in your capture card, then choose Scan for devices.".to_string()),
-                    Some(s) if s.error.is_some() => ("Capture card stopped", s.error.clone().unwrap_or_default()),
-                    _ => ("No picture yet", "Turn on your PS5 and check the HDMI cable going into the capture card.".into()),
+                let (pill, pill_fill, pill_fg, title, hint, show_scan) = match &stats {
+                    None => ("Capture card", LAMP_DIM, LAMP, "No capture card detected", "Plug in your HDMI capture card, then scan for devices.", true),
+                    Some(s) if s.error.is_some() => ("Stopped", FLARE_DIM, FLARE, "Capture card stopped", s.error.as_deref().unwrap_or(""), true),
+                    _ => ("Waiting", LAMP_DIM, LAMP, "Waiting for picture", "Turn on your PS5 and check the HDMI cable going into the capture card.", false),
                 };
-                Self::stage_message(p, screen, title, &hint);
+                let box_w = (screen.width() - 64.0).min(480.0);
+                let hero = Rect::from_center_size(screen.center(), vec2(box_w, 210.0));
+                let mut do_scan = false;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(hero), |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        widgets::badge(ui, pill, pill_fill, pill_fg);
+                        ui.label(egui::RichText::new(title).font(display(38.0)).color(PAPER));
+                        ui.label(egui::RichText::new(hint).size(15.0).color(HAZE));
+                        if show_scan {
+                            ui.add_space(6.0);
+                            if ui.add(egui::Button::new("Scan for devices").min_size(vec2(160.0, 34.0))).clicked() {
+                                do_scan = true;
+                            }
+                        }
+                    });
+                });
+                if do_scan {
+                    self.rescan();
+                }
             }
         }
         if let Some(v) = &self.video {
-            p.text(pos2(screen.left() + 4.0, cap_y), Align2::LEFT_CENTER, &v.name, FontId::proportional(16.0), PAPER);
+            ui.painter().text(pos2(screen.left() + 4.0, cap_y), Align2::LEFT_CENTER, &v.name, FontId::proportional(14.5), PAPER);
         }
         if let Some(s) = stats.filter(|s| s.width > 0) {
             let sound = match (&self.s.audio, &s.audio) {
@@ -572,44 +657,161 @@ impl App {
                 (Some(_), None) => "Sound on".into(),
                 (None, None) => "Sound off".into(),
             };
-            p.text(pos2(screen.right() - 4.0, cap_y), Align2::RIGHT_CENTER, sound, FontId::proportional(15.0), HAZE);
+            ui.painter().text(pos2(screen.right() - 4.0, cap_y), Align2::RIGHT_CENTER, sound, FontId::proportional(14.0), HAZE);
+        } else {
+            ui.painter().text(pos2(screen.right() - 4.0, cap_y), Align2::RIGHT_CENTER, "Esc leave  ·  F1 stats  ·  F11 fullscreen", FontId::proportional(13.0), HAZE);
         }
+    }
+
+    fn remote_stage(&mut self, ui: &mut egui::Ui, screen: Rect, cap_y: f32) {
+        let selected = self.selected_console();
+        let (pill, pill_fill, pill_fg, title, hint) = match &selected {
+            _ if self.discovery_failed => (
+                "Network error",
+                FLARE_DIM,
+                FLARE,
+                "Network unavailable".to_owned(),
+                "nagito could not open a network socket for Remote Play. Check your firewall.".to_owned(),
+            ),
+            None => (
+                "Scanning LAN",
+                LAMP_DIM,
+                LAMP,
+                "Looking for your PS5".to_owned(),
+                "Turn on the console on the same network with Remote Play enabled (Settings → System → Remote Play).".to_owned(),
+            ),
+            Some(c) => match (&c.linked, &c.power) {
+                (None, _) => (
+                    "Not linked",
+                    LAMP_DIM,
+                    LAMP,
+                    c.name.clone(),
+                    "Link it once with the 8-digit code from your PS5, then jump in any time.".to_owned(),
+                ),
+                (_, Some(remote::Power::Resting)) => (
+                    "Rest mode",
+                    LAMP_DIM,
+                    LAMP,
+                    c.name.clone(),
+                    "Your console is resting. Wake it up from the button on the right.".to_owned(),
+                ),
+                (_, Some(remote::Power::Ready)) if !c.app.is_empty() => (
+                    "Ready to play",
+                    SIGNAL_DIM,
+                    SIGNAL,
+                    c.name.clone(),
+                    format!("Currently playing {}. Press Enter to jump straight in.", c.app),
+                ),
+                (_, Some(remote::Power::Ready)) => (
+                    "Ready to play",
+                    SIGNAL_DIM,
+                    SIGNAL,
+                    c.name.clone(),
+                    "Connected on your local network. Press Enter to start streaming.".to_owned(),
+                ),
+                (Some(l), None) if l.shared => (
+                    "Shared over internet",
+                    SIGNAL_DIM,
+                    SIGNAL,
+                    c.name.clone(),
+                    "Shared by a friend. Press Enter to connect over the internet.".to_owned(),
+                ),
+                _ => (
+                    "Offline",
+                    FLARE_DIM,
+                    FLARE,
+                    c.name.clone(),
+                    "Not found on your network right now. Turn it on or check your connection.".to_owned(),
+                ),
+            },
+        };
+
+        let box_w = (screen.width() - 64.0).min(540.0);
+        let hero = Rect::from_center_size(screen.center(), vec2(box_w, 240.0));
+        let mut open_stream_settings = false;
+        let q = self.s.quality();
+        let codec = if q.hevc { "HEVC" } else { "H.264" };
+        let mode_tag = if self.s.mode == Mode::Smooth { "Frame gen" } else { "Responsive" };
+        let scaler_tag = self.scaler_name();
+        let res_tag = format!("{}p", q.height);
+        let fps_tag = format!("{} fps", q.fps);
+        let rate_tag = format!("{} Mbps", self.s.bitrate_mbps);
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(hero), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                widgets::badge(ui, pill, pill_fill, pill_fg);
+                ui.label(egui::RichText::new(&title).font(display(44.0)).color(PAPER));
+                ui.label(egui::RichText::new(&hint).size(15.0).color(HAZE));
+                if selected.is_some() {
+                    ui.add_space(6.0);
+                    widgets::badge_row(
+                        ui,
+                        &[
+                            (&res_tag, PANEL, PAPER),
+                            (&fps_tag, PANEL, PAPER),
+                            (codec, PANEL, PAPER),
+                            (&rate_tag, PANEL, PAPER),
+                            (mode_tag, PANEL, LAMP),
+                            (scaler_tag, PANEL, HAZE),
+                        ],
+                    );
+                    ui.add_space(2.0);
+                    if ui.link(egui::RichText::new("Adjust stream quality →").size(13.5).color(LAMP)).clicked() {
+                        open_stream_settings = true;
+                    }
+                }
+            });
+        });
+        if open_stream_settings {
+            self.settings_open = true;
+            self.settings_tab = SettingsTab::Stream;
+        }
+
+        let p = ui.painter();
+        if let Some(c) = selected {
+            p.text(pos2(screen.left() + 4.0, cap_y), Align2::LEFT_CENTER, &c.addr, FontId::proportional(14.5), PAPER);
+        }
+        p.text(pos2(screen.right() - 4.0, cap_y), Align2::RIGHT_CENTER, "Esc leave  ·  F1 stats  ·  F11 fullscreen", FontId::proportional(13.0), HAZE);
     }
 
     /// Linking walks through the PS5's Link Device screen, so the steps are numbered.
     fn link_stage(&mut self, ui: &mut egui::Ui, area: Rect) {
         let screen = Self::screen_rect(area);
-        ui.painter().rect_filled(screen.expand(1.0), 16.0, LINE);
-        ui.painter().rect_filled(screen, 15.0, DEEP);
-        let col = Rect::from_center_size(screen.center(), vec2(screen.width().min(500.0) - 48.0, screen.height() - 48.0));
+        let p = ui.painter();
+        p.rect_filled(screen, 16.0, DEEP);
+        p.rect_stroke(screen, 16.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        let col = Rect::from_center_size(screen.center(), vec2((screen.width() - 48.0).min(480.0), (screen.height() - 40.0).min(440.0)));
         let account_ok = remote::parse_account_id(&self.s.account_id).is_some();
         let mut close = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(col), |ui| {
             let Some(form) = self.link.as_mut() else { return };
-            ui.add_space((col.height() - 380.0).max(0.0) / 2.0);
-            ui.label(egui::RichText::new(format!("Link {}", form.console.name)).font(display(40.0)).color(PAPER));
-            ui.add_space(8.0);
-            for (n, step) in [
-                "On the PS5, open Settings, then System, then Remote Play, then Link Device.",
-                "Type the 8-digit code it shows below.",
-                "Make sure your PSN account ID is filled in on the right.",
-            ]
-            .iter()
-            .enumerate()
-            {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(format!("{}", n + 1)).font(display(20.0)).color(LAMP));
-                    ui.label(egui::RichText::new(*step).color(PAPER));
-                });
-            }
-            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            widgets::badge(ui, "Pair console", LAMP_DIM, LAMP);
+            ui.label(egui::RichText::new(format!("Link {}", form.console.name)).font(display(36.0)).color(PAPER));
+            widgets::card(ui, |ui| {
+                for (n, step) in [
+                    "On the PS5, open Settings → System → Remote Play → Link Device.",
+                    "Enter the 8-digit code shown on your TV below.",
+                    "Make sure your PSN account ID is set in the sidebar or Settings.",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 10.0, LAMP_DIM);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}", n + 1), FontId::proportional(13.0), LAMP);
+                        ui.label(egui::RichText::new(*step).size(14.0).color(PAPER));
+                    });
+                }
+            });
             let busy = form.running.is_some();
             ui.add_enabled(
                 !busy,
-                egui::TextEdit::singleline(&mut form.pin).hint_text("8-digit code").char_limit(8).font(display(28.0)).desired_width(ui.available_width()),
+                egui::TextEdit::singleline(&mut form.pin).hint_text("8-digit code").char_limit(8).font(display(26.0)).desired_width(ui.available_width()),
             );
             form.pin.retain(|c| c.is_ascii_digit());
-            ui.add_space(12.0);
 
             if let Some(link) = &form.running {
                 match link.result() {
@@ -643,14 +845,12 @@ impl App {
                 }
             } else {
                 if let Some(e) = &form.error {
-                    ui.label(egui::RichText::new(e).color(FLARE));
-                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(e).size(13.5).color(FLARE));
                 }
                 let ready = form.pin.len() == 8 && account_ok;
                 ui.horizontal(|ui| {
-                    ui.set_width(ui.available_width());
-                    let w = ui.available_width() * 0.6;
-                    ui.allocate_ui(vec2(w, 60.0), |ui| {
+                    let w = (ui.available_width() - 96.0).max(160.0);
+                    ui.allocate_ui(vec2(w, 52.0), |ui| {
                         if widgets::start_button(ui, ready, "Link console").clicked() {
                             let account = remote::parse_account_id(&self.s.account_id).unwrap_or_default();
                             match remote::Link::start(&form.console.addr, form.console.ps5, account, form.pin.parse().unwrap_or(0)) {
@@ -662,12 +862,12 @@ impl App {
                             }
                         }
                     });
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 52.0))).clicked() {
                         close = true;
                     }
                 });
                 if !account_ok {
-                    ui.label(egui::RichText::new("Your PSN account ID is missing or not valid.").size(14.0).color(FLARE));
+                    ui.label(egui::RichText::new("Your PSN account ID is missing or not valid.").size(13.5).color(FLARE));
                 }
             }
         });
@@ -680,47 +880,49 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui, side: Rect, ctx: &egui::Context) {
-        ui.painter().rect_filled(side, 20.0, PANEL.gamma_multiply(0.85));
-        let content = side.shrink(22.0);
-        let start_rect = Rect::from_min_max(pos2(content.left(), content.bottom() - 60.0), content.max);
-        let top = Rect::from_min_max(content.min, pos2(content.right(), start_rect.top() - 16.0));
+        let p = ui.painter();
+        p.rect_filled(side, 18.0, CARD.gamma_multiply(0.92));
+        p.rect_stroke(side, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+
+        let pad = 18.0;
+        let content = side.shrink(pad);
+        let start_rect = Rect::from_min_max(pos2(content.left(), content.bottom() - 52.0), content.max);
+        let sep_y = start_rect.top() - 12.0;
+        p.line_segment([pos2(side.left() + 14.0, sep_y), pos2(side.right() - 14.0, sep_y)], Stroke::new(1.0, LINE.gamma_multiply(0.8)));
+        let top = Rect::from_min_max(content.min, pos2(content.right(), sep_y - 10.0));
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(top), |ui| {
             egui::ScrollArea::vertical().id_salt("sidebar").auto_shrink(false).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                section(ui, "Source");
-                let card = self.video.as_ref().map_or("None connected".to_owned(), |v| v.name.clone());
-                if widgets::source_row(ui, self.s.source == Source::Capture, "Capture card", &card, true).clicked() {
-                    self.s.source = Source::Capture;
+                ui.spacing_mut().item_spacing.y = 7.0;
+
+                label_caps(ui, "SOURCE");
+                let prev_source = self.s.source;
+                widgets::segmented(ui, &mut self.s.source, &[(Source::Capture, "Capture card"), (Source::RemotePlay, "PlayStation 5")]);
+                if self.s.source != prev_source && self.s.source == Source::Capture {
                     self.link = None;
                 }
-                let ps = self.selected_console().map_or("Remote Play over your network".to_owned(), |c| format!("Remote Play to {}", c.name));
-                if widgets::source_row(ui, self.s.source == Source::RemotePlay, "PlayStation 5", &ps, true).clicked() {
-                    self.s.source = Source::RemotePlay;
-                }
 
+                ui.add_space(2.0);
                 match self.s.source {
                     Source::Capture => self.capture_settings(ui),
                     Source::RemotePlay => self.remote_settings(ui),
                 }
 
-                section(ui, "Picture");
+                widgets::divider(ui);
+
+                label_caps(ui, "PICTURE");
                 widgets::segmented(ui, &mut self.s.mode, &[(Mode::Responsive, "Responsive"), (Mode::Smooth, "Frame gen")]);
-                ui.label(egui::RichText::new(self.mode_note()).size(14.0).color(HAZE));
+                ui.label(egui::RichText::new(self.mode_note()).size(13.0).color(HAZE));
+
                 ui.add_space(4.0);
-                section(ui, "Scaling");
+                label_caps(ui, "SCALING");
                 widgets::segmented(ui, &mut self.s.scaler, &[(Scaler::RtxVideo, "RTX VSR"), (Scaler::Fsr, "FSR 1"), (Scaler::Bicubic, "Bicubic"), (Scaler::Bilinear, "Basic")]);
                 if self.s.scaler == Scaler::RtxVideo {
                     let why = self.stats().and_then(|s| s.vsr).and_then(|r| r.err());
-                    let text = why.map_or("NVIDIA's AI upscaler, for Remote Play on RTX cards. Also cleans up compression blockiness. Falls back to FSR 1 when unavailable.".to_owned(), |e| format!("Using FSR 1 instead: {e}."));
-                    ui.label(egui::RichText::new(text).size(14.0).color(HAZE));
+                    let text = why.map_or("NVIDIA AI upscaler for RTX cards. Falls back to FSR 1 when unavailable.".to_owned(), |e| format!("Using FSR 1 instead: {e}."));
+                    ui.label(egui::RichText::new(text).size(13.0).color(HAZE));
                 }
-                ui.horizontal(|ui| {
-                    ui.label("Sharpen");
-                    ui.spacing_mut().slider_width = ui.available_width() - 56.0;
-                    ui.add(egui::Slider::new(&mut self.s.sharpness, 0.0..=1.0).show_value(false));
-                    ui.label(egui::RichText::new(format!("{:.0}%", self.s.sharpness * 100.0)).color(HAZE));
-                });
+                slider_inline(ui, "Sharpen", &mut self.s.sharpness, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
             });
         });
 
@@ -762,41 +964,76 @@ impl App {
         }
         egui::ComboBox::from_id_salt("audio")
             .width(w)
-            .selected_text(self.s.audio.clone().map_or("Sound off".to_owned(), |a| format!("Sound from {a}")))
+            .selected_text(self.s.audio.clone().map_or("Sound off".to_owned(), |a| format!("Sound: {a}")))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.s.audio, None, "Sound off");
                 for a in &self.audios {
                     ui.selectable_value(&mut self.s.audio, Some(a.clone()), a);
                 }
             });
-        if ui.link(egui::RichText::new("Scan for devices").color(LAMP)).clicked() {
+        if ui.link(egui::RichText::new("Scan for devices").size(13.5).color(LAMP)).clicked() {
             self.rescan();
         }
     }
 
     fn remote_settings(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Consoles");
+        label_caps(ui, "CONSOLES");
         let consoles = self.consoles();
         if consoles.is_empty() {
-            ui.label(egui::RichText::new("Searching your network…").color(HAZE));
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new("Searching your network…").size(13.5).color(HAZE));
+            });
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
         let selected = self.selected_console().map(|c| c.id);
         for c in consoles {
-            let state = match (&c.linked, &c.power) {
-                (None, _) => "Not linked yet",
-                (_, Some(remote::Power::Ready)) => "Ready to play",
-                (_, Some(remote::Power::Resting)) => "Resting",
-                (Some(l), None) if l.shared => "Shared by a friend",
-                _ => "Not on your network",
+            let (state, dot) = match (&c.linked, &c.power) {
+                (None, _) => ("Not linked yet", Some(LAMP)),
+                (_, Some(remote::Power::Ready)) => ("Ready to play", Some(SIGNAL)),
+                (_, Some(remote::Power::Resting)) => ("Resting", Some(LAMP)),
+                (Some(l), None) if l.shared => ("Shared by a friend", Some(SIGNAL)),
+                _ => ("Not on your network", Some(HAZE)),
             };
-            if widgets::source_row(ui, selected.as_ref() == Some(&c.id), &c.name, state, c.power.is_some()).clicked() {
+            if widgets::source_row(ui, selected.as_ref() == Some(&c.id), &c.name, state, c.power.is_some(), dot).clicked() {
                 self.s.console = Some(c.id.clone());
                 self.link = None;
             }
         }
-        section(ui, "Friend's PS5");
-        ui.add(egui::TextEdit::singleline(&mut self.invite_entry).hint_text("Paste an invite link").desired_width(ui.available_width()));
+
+        ui.add_space(2.0);
+        self.invite_input(ui);
+
+        let valid = remote::parse_account_id(&self.s.account_id).is_some();
+        if valid && !self.editing_psn && self.psn_job.is_none() {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.5, SIGNAL);
+                ui.label(egui::RichText::new("PSN account linked").size(13.5).color(HAZE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.link(egui::RichText::new("Edit").size(13.0).color(LAMP)).clicked() {
+                        self.editing_psn = true;
+                    }
+                });
+            });
+        } else {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                label_caps(ui, "PSN ACCOUNT ID");
+                if valid {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.link(egui::RichText::new("Hide").size(13.0).color(HAZE)).clicked() {
+                            self.editing_psn = false;
+                        }
+                    });
+                }
+            });
+            self.psn_account_controls(ui, true);
+        }
+    }
+
+    fn invite_input(&mut self, ui: &mut egui::Ui) {
+        ui.add(egui::TextEdit::singleline(&mut self.invite_entry).hint_text("Paste a friend's invite link…").desired_width(ui.available_width()));
         if !self.invite_entry.trim().is_empty() {
             match remote::parse_invite(&self.invite_entry) {
                 Some(l) => {
@@ -805,23 +1042,25 @@ impl App {
                     self.s.console = Some(l.host_id.clone());
                     self.s.consoles.push(l);
                     self.invite_entry.clear();
-                    self.notify(format!("Added {name}. Over the internet, a bitrate of 10 to 20 Mbps works best."), true);
+                    self.notify(format!("Added {name}. Over the internet, 10 to 20 Mbps works best."), true);
                 }
                 None => {
-                    ui.label(egui::RichText::new("That is not a nagito invite link.").size(14.0).color(FLARE));
+                    ui.label(egui::RichText::new("That is not a nagito invite link.").size(13.0).color(FLARE));
                 }
             }
         }
-        section(ui, "PSN account ID");
+    }
+
+    fn psn_account_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
         let valid = remote::parse_account_id(&self.s.account_id).is_some();
-        ui.add(egui::TextEdit::singleline(&mut self.s.account_id).hint_text("For example AbCdEfGh123=").desired_width(ui.available_width()));
+        ui.add(egui::TextEdit::singleline(&mut self.s.account_id).hint_text("e.g. AbCdEfGh123=").desired_width(ui.available_width()));
         if let Some(job) = &self.psn_job {
             let done = job.lock().unwrap().take();
             match done {
                 None => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(egui::RichText::new("Getting your account ID from PSN…").size(14.0).color(HAZE));
+                        ui.label(egui::RichText::new("Getting your account ID from PSN…").size(13.5).color(HAZE));
                     });
                     ui.ctx().request_repaint_after(Duration::from_millis(150));
                 }
@@ -829,19 +1068,23 @@ impl App {
                     self.s.account_id = id;
                     self.psn_job = None;
                     self.psn_redirect.clear();
+                    self.editing_psn = false;
+                    self.notify("PSN account ID saved.", true);
                 }
                 Some(Err(e)) => {
                     self.psn_job = None;
-                    self.psn_redirect.clear(); // otherwise the same bad code retries every frame
+                    self.psn_redirect.clear();
                     self.notify(e, false);
                 }
             }
-        } else if !valid {
-            ui.label(egui::RichText::new("Needed to link and stream. Sign in to PSN in your browser, then paste the address the page ends on.").size(14.0).color(HAZE));
-            if ui.button("Sign in to PSN").clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(psn::login_url()));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.psn_redirect).hint_text("Paste the address here").desired_width(ui.available_width()));
+        } else if !valid || !compact {
+            ui.label(egui::RichText::new("Sign in to PSN in your browser, then paste the address the page ends on.").size(13.0).color(HAZE));
+            ui.horizontal(|ui| {
+                if ui.button("Sign in to PSN").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(psn::login_url()));
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.psn_redirect).hint_text("Paste redirect URL").desired_width(ui.available_width()));
+            });
             if let Some(code) = psn::code_from_redirect(&self.psn_redirect) {
                 let job = Arc::new(std::sync::Mutex::new(None));
                 let (j, c) = (job.clone(), ui.ctx().clone());
@@ -854,188 +1097,341 @@ impl App {
         }
     }
 
-    /// Everything that is set once and rarely touched, so the sidebar stays short.
-    fn settings_stage(&mut self, ui: &mut egui::Ui, area: Rect) {
-        let screen = Self::screen_rect(area);
-        ui.painter().rect_filled(screen, 20.0, PANEL.gamma_multiply(0.85));
-        let col = Rect::from_min_max(screen.min + vec2(32.0, 28.0), screen.max - vec2(32.0, 20.0));
+    /// Full-width modern Settings layout: left category rail + grouped cards on the right.
+    fn settings_view(&mut self, ui: &mut egui::Ui, body: Rect) {
+        let gap = 18.0;
+        let nav_w = (body.width() * 0.22).clamp(192.0, 232.0);
+        let nav_rect = Rect::from_min_max(body.min, pos2(body.left() + nav_w, body.bottom()));
+        let content_rect = Rect::from_min_max(pos2(nav_rect.right() + gap, body.top()), body.max);
+
+        // Left navigation rail
+        let p = ui.painter();
+        p.rect_filled(nav_rect, 16.0, CARD.gamma_multiply(0.92));
+        p.rect_stroke(nav_rect, 16.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+
+        let stream_badge = format!("{}p", if self.s.res == Res::P1080 { 1080 } else { 720 });
+        let vol_badge = format!("{:.0}%", self.s.volume * 100.0);
+        let kbm_badge = if self.s.kbm { "On" } else { "Off" };
+        let cons_badge = self.s.consoles.len().to_string();
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect.shrink(12.0)), |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                label_caps(ui, "SETTINGS");
+            });
+            ui.add_space(4.0);
+            for tab in SettingsTab::ALL {
+                let b = match tab {
+                    SettingsTab::Stream => Some(stream_badge.as_str()),
+                    SettingsTab::Display => Some(vol_badge.as_str()),
+                    SettingsTab::Controller => None,
+                    SettingsTab::Kbm => Some(kbm_badge),
+                    SettingsTab::Consoles => Some(cons_badge.as_str()),
+                };
+                if widgets::nav_item(ui, self.settings_tab == tab, tab.label(), b).clicked() {
+                    self.settings_tab = tab;
+                    self.rebinding = None;
+                }
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("↑↓ Switch  ·  Esc Done").size(12.5).color(HAZE));
+                });
+            });
+        });
+
+        // Right content surface
+        let p = ui.painter();
+        p.rect_filled(content_rect, 16.0, PANEL.gamma_multiply(0.55));
+        p.rect_stroke(content_rect, 16.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+
+        let inner = content_rect.shrink2(vec2(26.0, 20.0));
+        let col_w = inner.width().min(780.0);
+        let pad_x = ((inner.width() - col_w) * 0.5).max(0.0);
+        let col_rect = Rect::from_min_max(pos2(inner.left() + pad_x, inner.top()), pos2(inner.right() - pad_x, inner.bottom()));
         let mut forget = None;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(col), |ui| {
-            egui::ScrollArea::vertical().id_salt("settings").auto_shrink(false).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label(egui::RichText::new("Settings").font(display(40.0)).color(PAPER));
-                let note = |ui: &mut egui::Ui, t: &str| {
-                    ui.label(egui::RichText::new(t).size(14.0).color(HAZE));
-                };
-                ui.columns(2, |cols| {
-                let (left, right) = cols.split_at_mut(1);
-                let (ui, ui2) = (&mut left[0], &mut right[0]);
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui2.spacing_mut().item_spacing.y = 8.0;
-                ui.set_max_width(ui.available_width() - 24.0);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(col_rect), |ui| {
+            egui::ScrollArea::vertical().id_salt(("settings_scroll", self.settings_tab)).auto_shrink(false).show(ui, |ui| {
+                ui.set_max_width(col_w);
+                ui.spacing_mut().item_spacing.y = 12.0;
 
-                group(ui, "Remote Play stream");
-                section(ui, "Resolution");
-                widgets::segmented(ui, &mut self.s.res, &[(Res::P1080, "1080p"), (Res::P720, "720p")]);
-                section(ui, "Frame rate");
-                widgets::segmented(ui, &mut self.s.fps, &[(60, "60 fps"), (30, "30 fps")]);
-                note(ui, "GTA VI runs at 30 fps on PS5. Streaming at 30 spends the whole bitrate on half as many frames, so each one is sharper. Pair it with Smooth 60.");
-                section(ui, "Video codec");
-                widgets::segmented(ui, &mut self.s.hevc, &[(true, "HEVC"), (false, "H.264")]);
-                note(ui, "HEVC looks better at the same bitrate. Use H.264 only if the picture fails to start.");
-                section(ui, "Bitrate");
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = ui.available_width() - 80.0;
-                    ui.add(egui::Slider::new(&mut self.s.bitrate_mbps, 10..=100).show_value(false));
-                    ui.label(egui::RichText::new(format!("{} Mbps", self.s.bitrate_mbps)).color(HAZE));
-                });
-                note(ui, "Higher is sharper. 50 to 100 is fine over Ethernet; lower it on Wi-Fi if the picture stutters.");
+                ui.label(egui::RichText::new(self.settings_tab.label()).font(display(32.0)).color(PAPER));
+                ui.label(egui::RichText::new(self.settings_tab.subtitle()).size(14.0).color(HAZE));
+                ui.add_space(2.0);
 
-                group(ui, "Display");
-                section(ui, "Frame delivery");
-                widgets::segmented(ui, &mut self.s.present, &[(Present::LowDelay, "Low delay"), (Present::Tearing, "No sync"), (Present::Vsync, "VSync")]);
-                note(
-                    ui,
-                    match self.s.present {
-                        Present::LowDelay => "Shows the newest frame at each refresh without tearing.",
-                        Present::Tearing => "Shows frames the instant they are ready. Best with G-Sync or FreeSync: the screen then refreshes exactly when each frame lands, so 60 fps is perfectly even. Without them it may tear.",
-                        Present::Vsync => "Waits for the display. About one refresh more delay.",
-                    },
-                );
-                widgets::toggle(ui, &mut self.s.start_fullscreen, "Play in fullscreen");
-                widgets::toggle(ui, &mut self.s.show_stats, "Show stats while playing (F1)");
-
-                let ui = ui2;
-                group(ui, "Sound");
-                ui.horizontal(|ui| {
-                    ui.label("Volume");
-                    ui.spacing_mut().slider_width = ui.available_width() - 56.0;
-                    ui.add(egui::Slider::new(&mut self.s.volume, 0.0..=1.0).show_value(false));
-                    ui.label(egui::RichText::new(format!("{:.0}%", self.s.volume * 100.0)).color(HAZE));
-                });
-
-                group(ui, "Controller");
-                widgets::toggle(ui, &mut self.s.rumble, "Rumble");
-                widgets::toggle(ui, &mut self.s.triggers, "Adaptive triggers on DualSense");
-                widgets::toggle(ui, &mut self.s.haptics, "DualSense haptics (USB cable only)");
-                widgets::toggle(ui, &mut self.s.motion, "Motion controls");
-                widgets::toggle(ui, &mut self.s.touchpad, "Touchpad");
-                widgets::toggle(ui, &mut self.s.mic, "Microphone (press the mic button to talk)");
-                note(ui, "Controller changes apply the next time you start playing.");
-                egui::CollapsingHeader::new("Button layout").id_salt("remap").show(ui, |ui| {
-                    for (i, pad) in remote::BUTTONS.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(*pad);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let cur = &mut self.s.button_map[i];
-                                egui::ComboBox::from_id_salt(("map", i)).width(150.0).selected_text(remote::BUTTONS[*cur as usize & 15]).show_ui(ui, |ui| {
-                                    for (j, ps) in remote::BUTTONS.iter().enumerate() {
-                                        ui.selectable_value(cur, j as u8, *ps);
-                                    }
-                                });
-                            });
-                        });
-                    }
-                    if ui.button("Reset layout").clicked() {
-                        self.s.button_map = std::array::from_fn(|i| i as u8);
-                    }
-                });
-
-                group(ui, "Keyboard and mouse");
-                widgets::toggle(ui, &mut self.s.kbm, "Play with keyboard and mouse");
-                note(ui, "For Remote Play. The mouse aims with the right stick using raw input (Windows pointer speed and acceleration are ignored), WASD moves, and every key, mouse button and wheel direction can be rebound. Esc leaves the game and frees the cursor.");
-                let slider = |ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, text: String| {
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        ui.spacing_mut().slider_width = ui.available_width() - 56.0;
-                        ui.add(egui::Slider::new(v, range).show_value(false));
-                        ui.label(egui::RichText::new(text).color(HAZE));
-                    });
-                };
-                let sens = format!("{:.1}×", self.s.mouse_sens);
-                slider(ui, "Mouse speed", &mut self.s.mouse_sens, 0.2..=10.0, sens);
-                let dz = format!("{:.0}%", self.s.aim_dead_zone * 100.0);
-                slider(ui, "Aim dead zone", &mut self.s.aim_dead_zone, 0.0..=0.4, dz);
-                note(ui, "Raise the dead zone if small mouse moves do nothing in game; lower it if aim feels jumpy.");
-                widgets::toggle(ui, &mut self.s.invert_y, "Invert mouse up and down");
-                egui::CollapsingHeader::new("Key bindings").id_salt("keys").show(ui, |ui| {
-                    note(ui, "Click a binding, then press a key, mouse button or scroll the wheel. Esc clears it.");
-                    for i in 0..input::DEFAULT.len() {
-                        ui.horizontal(|ui| {
-                            ui.label(input::action_name(i));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let text = if self.rebinding.is_some_and(|r| r.0 == i) {
-                                    "Press something…".to_owned()
-                                } else if self.s.keys[i].is_empty() {
-                                    "None".to_owned()
-                                } else {
-                                    self.s.keys[i].clone()
-                                };
-                                if ui.add(egui::Button::new(text).min_size(vec2(150.0, 0.0))).clicked() {
-                                    self.rebinding = Some((i, false));
-                                }
-                            });
-                        });
-                    }
-                    if ui.button("Reset bindings").clicked() {
-                        self.s.keys = input::defaults();
-                    }
-                });
-                if let Some((i, armed)) = self.rebinding {
-                    let (got, idle) = ui.ctx().input(|inp| (input::capture(inp, armed), !inp.pointer.any_down() && inp.modifiers.is_none()));
-                    if let Some(name) = got.filter(|_| armed || idle) {
-                        // one binding per input: take it away from any other action first
-                        for k in self.s.keys.iter_mut().filter(|k| !name.is_empty() && **k == name) {
-                            k.clear();
-                        }
-                        self.s.keys[i] = name;
-                        self.rebinding = None;
-                    } else if !armed && idle {
-                        self.rebinding = Some((i, true));
-                    }
+                match self.settings_tab {
+                    SettingsTab::Stream => self.tab_stream(ui),
+                    SettingsTab::Display => self.tab_display(ui),
+                    SettingsTab::Controller => self.tab_controller(ui),
+                    SettingsTab::Kbm => self.tab_kbm(ui),
+                    SettingsTab::Consoles => self.tab_consoles(ui, &mut forget),
                 }
-
-                group(ui, "Linked consoles");
-                if self.s.consoles.is_empty() {
-                    note(ui, "None yet. Link a PS5 from the PlayStation 5 source.");
-                }
-                let mut invite = None;
-                for c in &self.s.consoles {
-                    ui.horizontal(|ui| {
-                        ui.label(&c.name);
-                        ui.label(egui::RichText::new(if c.shared { "from a friend" } else { &c.addr }).color(HAZE));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Forget").clicked() {
-                                forget = Some(c.host_id.clone());
-                            }
-                            if !c.shared && ui.button("Invite a friend").clicked() {
-                                invite = Some(c.clone());
-                            }
-                        });
-                    });
-                }
-                if let Some(console) = invite {
-                    let job = Arc::new(std::sync::Mutex::new(None));
-                    let (j, ctx, ip) = (job.clone(), ui.ctx().clone(), console.addr.clone());
-                    std::thread::spawn(move || {
-                        let (n, mut ext) = remote::upnp_forward(&ip);
-                        if ext.is_empty() {
-                            // the router would not say; ask a public what-is-my-IP service
-                            ext = ureq::get("https://api.ipify.org").call().ok().and_then(|mut r| r.body_mut().read_to_string().ok()).unwrap_or_default();
-                        }
-                        *j.lock().unwrap() = Some((n, ext.trim().to_owned()));
-                        ctx.request_repaint();
-                    });
-                    self.share = Some(Share { console, job, ports: None, addr: String::new() });
-                }
-                self.share_panel(ui);
-                note(ui, "Links are saved, so you enter the PS5 code only once per console.");
-                });
+                ui.add_space(8.0);
             });
         });
         if let Some(id) = forget {
             self.s.consoles.retain(|c| c.host_id != id);
         }
+    }
+
+    fn tab_stream(&mut self, ui: &mut egui::Ui) {
+        widgets::card(ui, |ui| {
+            card_title(ui, "Video stream");
+            field_label(ui, "Resolution");
+            widgets::segmented(ui, &mut self.s.res, &[(Res::P1080, "1080p"), (Res::P720, "720p")]);
+
+            widgets::divider(ui);
+            field_label(ui, "Frame rate");
+            widgets::segmented(ui, &mut self.s.fps, &[(60, "60 fps"), (30, "30 fps")]);
+            note(ui, "For 30 fps PS5 games (like GTA VI), streaming at 30 spends the full bitrate on half as many frames for a sharper picture. Pair with Frame gen.");
+
+            widgets::divider(ui);
+            field_label(ui, "Video codec");
+            widgets::segmented(ui, &mut self.s.hevc, &[(true, "HEVC"), (false, "H.264")]);
+            note(ui, "HEVC looks sharper at the same bitrate. Switch to H.264 only if the stream fails to start.");
+        });
+
+        widgets::card(ui, |ui| {
+            card_title(ui, "Network bitrate");
+            ui.horizontal(|ui| {
+                ui.label("Target bitrate");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{} Mbps", self.s.bitrate_mbps)).color(LAMP));
+                });
+            });
+            ui.spacing_mut().slider_width = ui.available_width();
+            ui.add(egui::Slider::new(&mut self.s.bitrate_mbps, 10..=100).show_value(false));
+            note(ui, "Higher is sharper. 50–100 Mbps works great on wired Ethernet; drop to 10–25 Mbps on Wi-Fi or over the internet if it stutters.");
+        });
+    }
+
+    fn tab_display(&mut self, ui: &mut egui::Ui) {
+        widgets::card(ui, |ui| {
+            card_title(ui, "Frame delivery");
+            widgets::segmented(ui, &mut self.s.present, &[(Present::LowDelay, "Low delay"), (Present::Tearing, "No sync"), (Present::Vsync, "VSync")]);
+            note(
+                ui,
+                match self.s.present {
+                    Present::LowDelay => "Shows the newest frame at each refresh without tearing.",
+                    Present::Tearing => "Shows frames the instant they are ready. Best with G-Sync or FreeSync so 60 fps is perfectly even; may tear on fixed-refresh displays.",
+                    Present::Vsync => "Waits for vertical sync. Adds about one display refresh of latency.",
+                },
+            );
+        });
+
+        widgets::card(ui, |ui| {
+            card_title(ui, "Window & HUD");
+            widgets::toggle_row(ui, &mut self.s.start_fullscreen, "Play in fullscreen", Some("Automatically enter fullscreen when you start playing (F11 toggles anytime)."));
+            widgets::divider(ui);
+            widgets::toggle_row(ui, &mut self.s.show_stats, "Show performance stats", Some("Displays resolution, frame age, FPS, decode and network delay (F1 toggles)."));
+        });
+
+        widgets::card(ui, |ui| {
+            card_title(ui, "Audio");
+            slider_inline(ui, "Master volume", &mut self.s.volume, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
+        });
+    }
+
+    fn tab_controller(&mut self, ui: &mut egui::Ui) {
+        widgets::card(ui, |ui| {
+            card_title(ui, "DualSense & gamepad");
+            widgets::toggle_row(ui, &mut self.s.rumble, "Rumble", Some("Standard vibration motors over USB or Bluetooth."));
+            widgets::divider(ui);
+            widgets::toggle_row(ui, &mut self.s.triggers, "Adaptive triggers", Some("Dynamic trigger resistance on DualSense controllers."));
+            widgets::divider(ui);
+            widgets::toggle_row(ui, &mut self.s.haptics, "DualSense haptics", Some("High-definition audio haptics (requires USB cable)."));
+            widgets::divider(ui);
+            widgets::toggle_row(ui, &mut self.s.motion, "Motion controls", Some("Forward gyroscope and accelerometer to the console."));
+            widgets::divider(ui);
+            widgets::toggle_row(ui, &mut self.s.touchpad, "Touchpad", Some("Multi-touch input from the DualSense touchpad."));
+            widgets::divider(ui);
+            widgets::toggle_row(ui, &mut self.s.mic, "Controller microphone", Some("Press the DualSense mic button while playing to talk or mute."));
+            ui.add_space(2.0);
+            note(ui, "Controller settings apply the next time you start playing.");
+        });
+
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                card_title(ui, "Button layout");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Reset layout").clicked() {
+                        self.s.button_map = std::array::from_fn(|i| i as u8);
+                    }
+                });
+            });
+            egui::CollapsingHeader::new("Customize PS5 button mapping").id_salt("remap").show(ui, |ui| {
+                ui.add_space(4.0);
+                let cell_w = ((ui.available_width() - 24.0) * 0.5).max(200.0);
+                egui::Grid::new("remap_grid").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
+                    for row in 0..8 {
+                        for col in 0..2 {
+                            let i = row + col * 8;
+                            ui.horizontal(|ui| {
+                                ui.set_min_width(cell_w);
+                                ui.label(remote::BUTTONS[i]);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let cur = &mut self.s.button_map[i];
+                                    egui::ComboBox::from_id_salt(("map", i)).width(136.0).selected_text(remote::BUTTONS[*cur as usize & 15]).show_ui(ui, |ui| {
+                                        for (j, ps) in remote::BUTTONS.iter().enumerate() {
+                                            ui.selectable_value(cur, j as u8, *ps);
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    }
+
+    fn tab_kbm(&mut self, ui: &mut egui::Ui) {
+        widgets::card(ui, |ui| {
+            card_title(ui, "Keyboard and mouse");
+            widgets::toggle_row(
+                ui,
+                &mut self.s.kbm,
+                "Play with keyboard and mouse",
+                Some("For Remote Play. Esc leaves the game and releases the cursor."),
+            );
+            note(ui, "Mouse aims with the right stick using raw input (OS pointer speed and acceleration are ignored). WASD moves, and every key, mouse button and scroll direction can be rebound.");
+            widgets::divider(ui);
+            slider_inline(ui, "Mouse speed", &mut self.s.mouse_sens, 0.2..=10.0, |v| format!("{v:.1}×"));
+            slider_inline(ui, "Aim dead zone", &mut self.s.aim_dead_zone, 0.0..=0.4, |v| format!("{:.0}%", v * 100.0));
+            note(ui, "Raise dead zone if small mouse moves do nothing in game; lower it if aim feels jumpy.");
+            widgets::divider(ui);
+            widgets::toggle_row(ui, &mut self.s.invert_y, "Invert mouse up and down", None);
+        });
+
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                card_title(ui, "Key bindings");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Reset bindings").clicked() {
+                        self.s.keys = input::defaults();
+                        self.rebinding = None;
+                    }
+                });
+            });
+            note(ui, "Click a binding, then press any key, mouse button or scroll wheel. Press Esc to clear.");
+            ui.add_space(4.0);
+            let half = input::DEFAULT.len().div_ceil(2);
+            let cell_w = ((ui.available_width() - 24.0) * 0.5).max(200.0);
+            egui::Grid::new("kbm_grid").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
+                for row in 0..half {
+                    for col in 0..2 {
+                        let i = row + col * half;
+                        if i < input::DEFAULT.len() {
+                            ui.horizontal(|ui| {
+                                ui.set_min_width(cell_w);
+                                ui.label(input::action_name(i));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let active = self.rebinding.is_some_and(|r| r.0 == i);
+                                    let text = if active {
+                                        "Press something…".to_owned()
+                                    } else if self.s.keys[i].is_empty() {
+                                        "None".to_owned()
+                                    } else {
+                                        self.s.keys[i].clone()
+                                    };
+                                    let mut btn = egui::Button::new(egui::RichText::new(text).color(if active { DUSK } else if self.s.keys[i].is_empty() { HAZE } else { PAPER })).min_size(vec2(132.0, 28.0));
+                                    if active {
+                                        btn = btn.fill(LAMP);
+                                    }
+                                    if ui.add(btn).clicked() {
+                                        self.rebinding = Some((i, false));
+                                    }
+                                });
+                            });
+                        } else {
+                            ui.label("");
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+
+        if let Some((i, armed)) = self.rebinding {
+            let (got, idle) = ui.ctx().input(|inp| (input::capture(inp, armed), !inp.pointer.any_down() && inp.modifiers.is_none()));
+            if let Some(name) = got.filter(|_| armed || idle) {
+                for k in self.s.keys.iter_mut().filter(|k| !name.is_empty() && **k == name) {
+                    k.clear();
+                }
+                self.s.keys[i] = name;
+                self.rebinding = None;
+            } else if !armed && idle {
+                self.rebinding = Some((i, true));
+            }
+        }
+    }
+
+    fn tab_consoles(&mut self, ui: &mut egui::Ui, forget: &mut Option<String>) {
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                card_title(ui, "PSN account");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let valid = remote::parse_account_id(&self.s.account_id).is_some();
+                    widgets::badge(ui, if valid { "Linked" } else { "Not set" }, if valid { SIGNAL_DIM } else { FLARE_DIM }, if valid { SIGNAL } else { FLARE });
+                });
+            });
+            self.psn_account_controls(ui, false);
+        });
+
+        widgets::card(ui, |ui| {
+            card_title(ui, "Linked consoles");
+            if self.s.consoles.is_empty() {
+                note(ui, "No consoles linked yet. Choose PlayStation 5 on the Play screen to discover and link your PS5.");
+            }
+            let mut invite = None;
+            for (idx, c) in self.s.consoles.iter().enumerate() {
+                if idx > 0 {
+                    widgets::divider(ui);
+                }
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(egui::RichText::new(&c.name).size(15.5).color(PAPER));
+                        ui.label(egui::RichText::new(if c.shared { "Shared by a friend" } else { &c.addr }).size(13.0).color(HAZE));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Forget").clicked() {
+                            *forget = Some(c.host_id.clone());
+                        }
+                        if !c.shared && ui.button("Invite a friend").clicked() {
+                            invite = Some(c.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(console) = invite {
+                let job = Arc::new(std::sync::Mutex::new(None));
+                let (j, ctx, ip) = (job.clone(), ui.ctx().clone(), console.addr.clone());
+                std::thread::spawn(move || {
+                    let (n, mut ext) = remote::upnp_forward(&ip);
+                    if ext.is_empty() {
+                        ext = ureq::get("https://api.ipify.org").call().ok().and_then(|mut r| r.body_mut().read_to_string().ok()).unwrap_or_default();
+                    }
+                    *j.lock().unwrap() = Some((n, ext.trim().to_owned()));
+                    ctx.request_repaint();
+                });
+                self.share = Some(Share { console, job, ports: None, addr: String::new() });
+            }
+            self.share_panel(ui);
+            ui.add_space(2.0);
+            note(ui, "Links are saved locally, so you only enter the PS5 pairing code once per console.");
+        });
+
+        widgets::card(ui, |ui| {
+            card_title(ui, "Add a friend's PS5");
+            note(ui, "Paste an invite link from a friend to stream their console over the internet.");
+            self.invite_input(ui);
+        });
     }
 
     fn player(&mut self, ui: &mut egui::Ui, avail: Rect) {
@@ -1089,10 +1485,10 @@ impl App {
 
     fn share_panel(&mut self, ui: &mut egui::Ui) {
         let Some(share) = self.share.as_mut() else { return };
-        let note = |ui: &mut egui::Ui, t: &str, c: Color32| {
-            ui.label(egui::RichText::new(t).size(14.0).color(c));
+        let colored = |ui: &mut egui::Ui, t: &str, c: Color32| {
+            ui.label(egui::RichText::new(t).size(13.5).color(c));
         };
-        ui.add_space(8.0);
+        widgets::divider(ui);
         ui.label(egui::RichText::new(format!("Invite a friend to {}", share.console.name)).font(display(22.0)).color(PAPER));
         if share.ports.is_none() {
             if let Some((n, ext)) = share.job.lock().unwrap().take() {
@@ -1109,9 +1505,9 @@ impl App {
         }
         let manual = format!("In your router settings, forward TCP 9295 and UDP 9295, 9296, 9297 and 9302 to {}.", share.console.addr);
         match share.ports {
-            Some(5) => note(ui, "Router ports are open for your PS5.", SIGNAL),
-            Some(n) if n > 0 => note(ui, &format!("Your router opened only {n} of 5 ports. {manual}"), FLARE),
-            _ => note(ui, &format!("Your router did not let nagito open ports. {manual}"), FLARE),
+            Some(5) => colored(ui, "Router ports are open for your PS5.", SIGNAL),
+            Some(n) if n > 0 => colored(ui, &format!("Your router opened only {n} of 5 ports. {manual}"), FLARE),
+            _ => colored(ui, &format!("Your router did not let nagito open ports. {manual}"), FLARE),
         }
         ui.horizontal(|ui| {
             ui.label("Your address");
@@ -1129,9 +1525,9 @@ impl App {
             }
         });
         if !ready {
-            note(ui, "Needs your public address and your PSN account ID.", FLARE);
+            colored(ui, "Needs your public address and your PSN account ID.", FLARE);
         }
-        note(
+        colored(
             ui,
             "The link holds your PS5's Remote Play keys and your PSN account ID, so only send it to someone you trust. They can play whenever the PS5 is on, even when nagito is closed. To cut them off, remove this PC under Settings, System, Remote Play, Linked devices on the PS5, then link again.",
             HAZE,
@@ -1145,6 +1541,7 @@ impl App {
     fn pin_prompt(&mut self, ui: &mut egui::Ui, avail: Rect, wrong: bool) {
         let r = Rect::from_center_size(avail.center(), vec2(420.0, 220.0));
         ui.painter().rect_filled(r, 16.0, PANEL);
+        ui.painter().rect_stroke(r, 16.0, Stroke::new(1.0, LINE_HI), StrokeKind::Inside);
         let mut send = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(24.0)), |ui| {
             ui.label(egui::RichText::new("PS5 passcode").font(display(30.0)).color(PAPER));
@@ -1173,15 +1570,30 @@ impl App {
     }
 }
 
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(10.0);
-    ui.label(egui::RichText::new(title).size(15.0).color(HAZE));
+fn label_caps(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).size(11.5).strong().color(HAZE));
 }
 
-/// A settings group heading, one step up from `section`.
-fn group(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(18.0);
-    ui.label(egui::RichText::new(title).font(display(24.0)).color(LAMP));
+fn card_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).font(display(20.0)).color(LAMP));
+}
+
+fn field_label(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).size(14.5).color(PAPER));
+}
+
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(13.0).color(HAZE));
+}
+
+fn slider_inline(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, fmt: impl FnOnce(f32) -> String) {
+    let readout = fmt(*v);
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(80.0);
+        ui.add(egui::Slider::new(v, range).show_value(false));
+        ui.label(egui::RichText::new(readout).size(13.5).color(HAZE));
+    });
 }
 
 fn hud(ui: &egui::Ui, at: egui::Pos2, s: &video::Stats) {
@@ -1226,6 +1638,9 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if std::env::var_os("NAGITO_SCREENSHOT").is_some() {
+            return;
+        }
         eframe::set_value(storage, "nagito", &self.s);
     }
 
@@ -1330,6 +1745,13 @@ unsafe extern "system" {
     fn timeBeginPeriod(ms: u32) -> u32;
 }
 
+fn screenshot_size() -> [f32; 2] {
+    std::env::var("NAGITO_SCREENSHOT_SIZE")
+        .ok()
+        .and_then(|s| s.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])))
+        .unwrap_or([1280.0, 800.0])
+}
+
 fn main() -> eframe::Result {
     // 1 ms timer resolution so generated and real frames are presented on time, not on 15.6 ms ticks.
     unsafe { timeBeginPeriod(1) };
@@ -1352,7 +1774,7 @@ fn main() -> eframe::Result {
         wgpu_options,
         viewport: egui::ViewportBuilder::default()
             .with_title("nagito")
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size(screenshot_size())
             .with_min_inner_size([1000.0, 640.0])
             .with_active(!screenshot),
         persist_window: !screenshot,
