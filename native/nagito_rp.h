@@ -3,10 +3,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef _WIN32
 #ifdef NAGITO_BUILD
 #define NAGITO_API __declspec(dllexport)
 #else
 #define NAGITO_API __declspec(dllimport)
+#endif
+#else
+#define NAGITO_API __attribute__((visibility("default")))
 #endif
 
 enum { NAGITO_HOST_UNKNOWN = 0, NAGITO_HOST_READY = 1, NAGITO_HOST_STANDBY = 2 };

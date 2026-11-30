@@ -1,7 +1,9 @@
 // nagito Remote Play shim: chiaki-ng session + ffmpeg decode + Opus audio + SDL2 DualSense input.
 #define SDL_MAIN_HANDLED
 #include "nagito_rp.h"
+#ifdef _WIN32
 #include "vsr.h"
+#endif
 
 #include <chiaki/audio.h>
 #include <chiaki/common.h>
@@ -16,9 +18,18 @@
 #include <chiaki/thread.h>
 
 #include <SDL.h>
+#ifdef _WIN32
 #include <winsock2.h>
 #include <iphlpapi.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 #include <miniupnpc/miniupnpc.h>
 #include <miniupnpc/upnpcommands.h>
 #include <libavutil/hwcontext.h>
@@ -83,9 +94,10 @@ NAGITO_API void *nagito_discovery_start(NagitoHostsCb cb, void *user, const char
 	opt.host_drop_pings = 3;
 	opt.cb = discovery_cb;
 	opt.cb_user = d;
-	// Windows sends 255.255.255.255 out of one adapter only, so also broadcast on every IPv4 subnet.
+	// Broadcast on every active IPv4 subnet so multi-homed machines (e.g. Wi-Fi + VPN/VM adapters) reach the PS5.
 	struct sockaddr_storage bcast[32];
 	size_t nb = 0;
+#ifdef _WIN32
 	ULONG size = 32 * 1024;
 	IP_ADAPTER_ADDRESSES *aa = malloc(size);
 	if(aa && GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, aa, &size) == NO_ERROR)
@@ -109,6 +121,24 @@ NAGITO_API void *nagito_discovery_start(NagitoHostsCb cb, void *user, const char
 		}
 	}
 	free(aa);
+#else
+	struct ifaddrs *ifas = NULL;
+	if(getifaddrs(&ifas) == 0)
+	{
+		for(struct ifaddrs *a = ifas; a && nb < 16; a = a->ifa_next)
+		{
+			if(!a->ifa_addr || a->ifa_addr->sa_family != AF_INET)
+				continue;
+			if(!(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK) || !(a->ifa_flags & IFF_BROADCAST))
+				continue;
+			if(!a->ifa_broadaddr || a->ifa_broadaddr->sa_family != AF_INET)
+				continue;
+			memset(&bcast[nb], 0, sizeof(bcast[nb]));
+			memcpy(&bcast[nb++], a->ifa_broadaddr, sizeof(struct sockaddr_in));
+		}
+		freeifaddrs(ifas);
+	}
+#endif
 	// Shared consoles over the internet: ping their public address directly (port 9302 is forwarded).
 	for(int i = 0; i < extra_count && nb < 32; i++)
 	{
@@ -126,7 +156,7 @@ NAGITO_API void *nagito_discovery_start(NagitoHostsCb cb, void *user, const char
 	struct sockaddr_in in = {0};
 	in.sin_family = AF_INET;
 	in.sin_addr.s_addr = 0xffffffff;
-	struct sockaddr_storage addr;
+	struct sockaddr_storage addr = {0};
 	memcpy(&addr, &in, sizeof(in));
 	opt.send_addr = &addr;
 	opt.send_addr_size = sizeof(in);
@@ -229,7 +259,11 @@ NAGITO_API int nagito_upnp_forward(const char *console_ip, char *external_ip, si
 	struct UPNPUrls urls;
 	struct IGDdatas data;
 	char lan_ip[64] = {0};
+#if MINIUPNPC_API_VERSION >= 18
 	int igd = UPNP_GetValidIGD(devs, &urls, &data, lan_ip, sizeof(lan_ip), NULL, 0);
+#else
+	int igd = UPNP_GetValidIGD(devs, &urls, &data, lan_ip, sizeof(lan_ip));
+#endif
 	freeUPNPDevlist(devs);
 	if(igd != 1)
 	{
@@ -301,11 +335,13 @@ typedef struct {
 	int16_t mic_buf[MIC_SAMPLES * 2];
 	int mic_fill;
 
+#ifdef _WIN32
 	volatile int vsr_on, vsr_w, vsr_h;
 	int vsr_failed; // stop retrying after the driver said no, until the setting changes
 	Vsr *vsr;
 	uint8_t *rgba;
 	size_t rgba_size;
+#endif
 
 	ChiakiMutex stats_mutex;
 	uint64_t bytes;
@@ -359,6 +395,7 @@ static void frame_cb(ChiakiFfmpegDecoder *decoder, void *user)
 	}
 	int flags = (src->color_range == AVCOL_RANGE_JPEG ? NAGITO_FRAME_FULL_RANGE : 0)
 		| (src->colorspace == AVCOL_SPC_BT470BG || src->colorspace == AVCOL_SPC_SMPTE170M ? NAGITO_FRAME_BT601 : 0);
+#ifdef _WIN32
 	int ow = s->vsr_w & ~1, oh = s->vsr_h & ~1;
 	if(s->vsr_on && !s->vsr_failed && ow > w && oh > h)
 	{
@@ -383,6 +420,7 @@ static void frame_cb(ChiakiFfmpegDecoder *decoder, void *user)
 			goto done;
 		}
 	}
+#endif
 	s->cb.video(s->cb.user, s->nv12, w, h, flags, w, h);
 done:
 	av_frame_free(&sw);
@@ -603,6 +641,7 @@ static void *pad_thread(void *user)
 	Stream *s = user;
 	SDL_SetMainReady();
 	SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); // our window, not SDL's, has focus
+	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");             // full DualSense features via HIDAPI on Windows and macOS
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");      // rumble + adaptive triggers over USB and Bluetooth
 	if(SDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO) < 0)
 	{
@@ -809,7 +848,14 @@ NAGITO_API void *nagito_stream_start(const NagitoStreamConfig *cfg, const Nagito
 	s->stats_at_ms = SDL_GetTicks64();
 
 	ChiakiCodec codec = cfg->ps5 && cfg->hevc ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
-	if(chiaki_ffmpeg_decoder_init(&s->decoder, &s->log, codec, (unsigned)cfg->fps, "d3d11va", NULL, frame_cb, s) != CHIAKI_ERR_SUCCESS
+#ifdef _WIN32
+	const char *hw_dec = "d3d11va";
+#elif defined(__APPLE__)
+	const char *hw_dec = "videotoolbox";
+#else
+	const char *hw_dec = NULL;
+#endif
+	if((!hw_dec || chiaki_ffmpeg_decoder_init(&s->decoder, &s->log, codec, (unsigned)cfg->fps, hw_dec, NULL, frame_cb, s) != CHIAKI_ERR_SUCCESS)
 		&& chiaki_ffmpeg_decoder_init(&s->decoder, &s->log, codec, (unsigned)cfg->fps, NULL, NULL, frame_cb, s) != CHIAKI_ERR_SUCCESS)
 	{
 		copy_str(err, err_size, "Could not start the video decoder");
@@ -917,6 +963,7 @@ NAGITO_API void nagito_stream_stats(void *stream, NagitoStats *out)
 
 NAGITO_API void nagito_stream_set_vsr(void *stream, int on, int out_w, int out_h)
 {
+#ifdef _WIN32
 	Stream *s = stream;
 	if(!s)
 		return;
@@ -925,10 +972,14 @@ NAGITO_API void nagito_stream_set_vsr(void *stream, int on, int out_w, int out_h
 	s->vsr_w = out_w;
 	s->vsr_h = out_h;
 	s->vsr_on = on;
+#else
+	(void)stream; (void)on; (void)out_w; (void)out_h;
+#endif
 }
 
 NAGITO_API int nagito_vsr_selftest(uint8_t top[4], uint8_t bottom[4], char *err, size_t err_size)
 {
+#ifdef _WIN32
 	const int iw = 1920, ih = 1080, ow = 2560, oh = 1440;
 	Vsr *v = vsr_create(iw, ih, ow, oh, err, err_size);
 	if(!v)
@@ -953,6 +1004,11 @@ NAGITO_API int nagito_vsr_selftest(uint8_t top[4], uint8_t bottom[4], char *err,
 	free(rgba);
 	vsr_free(v);
 	return r;
+#else
+	(void)top; (void)bottom;
+	copy_str(err, err_size, "RTX Video is only available on Windows");
+	return -1;
+#endif
 }
 
 NAGITO_API void nagito_stream_stop(void *stream)
@@ -972,8 +1028,10 @@ NAGITO_API void nagito_stream_stop(void *stream)
 	chiaki_mutex_fini(&s->fx_mutex);
 	sws_freeContext(s->sws);
 	free(s->haptics_buf);
+#ifdef _WIN32
 	vsr_free(s->vsr);
 	free(s->rgba);
+#endif
 	free(s->nv12);
 	free(s);
 }
